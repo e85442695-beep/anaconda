@@ -28,8 +28,8 @@
     <decorationResolutionShift value="1" />
     <directionalScreenSpaceShadowQuality value="0.000000" />
     <fsrSharpen value="0.550000" />
-    <grassLod value="0.350000" />
-    <lodScale value="0.700000" />
+    <grassLod value="0.200000" />
+    <lodScale value="0.500000" />
     <texLodScale_Global value="1.000000" />
     <texLodScale_Mat_High value="0.500000" />
     <texLodScale_Mat_Med value="1.000000" />
@@ -43,7 +43,7 @@
     <texLodScale_SLOD2 value="8.000000" />
     <texLodScale_SLOD3 value="16.000000" />
     <texLodScale_SLOD4 value="32.000000" />
-    <smallCullThreshold value="1.500000" />
+    <smallCullThreshold value="2.200000" />
     <maxTexUpgradesPerFrame value="4" />
     <lensFlaresScreenResDivExponent value="2" />
     <motionBlur value="false" />

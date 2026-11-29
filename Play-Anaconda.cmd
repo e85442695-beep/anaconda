@@ -66,8 +66,8 @@ if not defined VICTORY_AMBIENT_ONCE set "VICTORY_AMBIENT_ONCE=1"
 if not defined VICTORY_AMBIENT_SHADE set "VICTORY_AMBIENT_SHADE=0.5,0.5"
 if not defined VICTORY_AMBIENT_SPECULAR set "VICTORY_AMBIENT_SPECULAR=1.0"
 if not defined VICTORY_AMBIENT_FAST set "VICTORY_AMBIENT_FAST=1"
-if not defined VICTORY_AMBIENT_FLOOR set "VICTORY_AMBIENT_FLOOR=0.05"
-if not defined VICTORY_AMBIENT_AIR set "VICTORY_AMBIENT_AIR=2.0"
+if not defined VICTORY_AMBIENT_FLOOR set "VICTORY_AMBIENT_FLOOR=0.18"
+if not defined VICTORY_AMBIENT_AIR set "VICTORY_AMBIENT_AIR=1.2"
 
 rem 4. Async Stage-2 relay, parallel landing, barrier coalescing, card steps & 6-core CPU command-list pipeline
 if not defined VICTORY_HELPER_PRIORITY set "VICTORY_HELPER_PRIORITY=1"
