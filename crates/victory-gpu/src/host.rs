@@ -8809,7 +8809,7 @@ impl FrameGenPacer {
         if mult < 2 || self.ema_ms < 20.0 {
             return None;
         }
-        let target_ms = (self.ema_ms / f64::from(mult)).clamp(8.0, 55.0);
+        let target_ms = (self.ema_ms / f64::from(mult)).clamp(8.0, 95.0);
         Some(std::time::Duration::from_micros((target_ms * 1000.0) as u64))
     }
 

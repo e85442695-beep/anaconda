@@ -34,10 +34,29 @@ const GLYPH_H: u32 = 7;
 const CELL_W: u32 = 6;
 const CELL_H: u32 = 9;
 const COLS: u32 = 20;
+const MINI_COLS: u32 = 13;
 const LINES: usize = 5;
 const PAD_X: u32 = 6;
 const PAD_Y: u32 = 4;
 const MARGIN: u32 = 12;
+
+fn is_mini() -> bool {
+    static MINI: OnceLock<bool> = OnceLock::new();
+    *MINI.get_or_init(|| {
+        std::env::var("VICTORY_FPS_HUD").ok().is_some_and(|v| {
+            let s = v.trim().to_ascii_lowercase();
+            s == "mini" || s == "minimal" || s == "fps" || s.starts_with("mini-")
+        })
+    })
+}
+
+fn hud_cols() -> u32 {
+    if is_mini() { MINI_COLS } else { COLS }
+}
+
+fn hud_lines() -> usize {
+    if is_mini() { 1 } else { LINES }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Corner {
@@ -53,9 +72,12 @@ enum Corner {
 fn parse_corner(raw: Option<&str>) -> Corner {
     match raw.map(str::trim) {
         Some("0") | Some("off") | Some("false") => Corner::Off,
-        Some("side") | Some("mid-right") | Some("side-right") | Some("mr") => Corner::MidRight,
+        Some("side") | Some("mid-right") | Some("side-right") | Some("mr") | Some("mini-side") => {
+            Corner::MidRight
+        }
         Some("side-left") | Some("mid-left") | Some("ml") => Corner::MidLeft,
-        Some("left") | Some("top-left") | Some("tl") => Corner::TopLeft,
+        Some("left") | Some("top-left") | Some("tl") | Some("mini") | Some("minimal")
+        | Some("fps") | Some("mini-left") => Corner::TopLeft,
         Some("bottom-right") | Some("br") => Corner::BottomRight,
         Some("bottom-left") | Some("bl") => Corner::BottomLeft,
         // Default ON in top-right (preserves existing default layout).
@@ -267,11 +289,11 @@ const fn glyph(c: u8) -> [u8; 7] {
     }
 }
 
-const fn box_dots() -> (u32, u32) {
-    (COLS * CELL_W + 2 * PAD_X, (LINES as u32) * CELL_H + 2 * PAD_Y - 2)
+fn box_dots() -> (u32, u32) {
+    (hud_cols() * CELL_W + 2 * PAD_X, (hud_lines() as u32) * CELL_H + 2 * PAD_Y - 2)
 }
 
-const fn box_pixels(scale: u32) -> (u32, u32) {
+fn box_pixels(scale: u32) -> (u32, u32) {
     let (dw, dh) = box_dots();
     (dw * scale, dh * scale)
 }
@@ -377,7 +399,7 @@ fn paint_hud(
                     let row = ty / CELL_H;
                     let gx = tx % CELL_W;
                     let gy = ty % CELL_H;
-                    if col < COLS && (row as usize) < LINES && gx < GLYPH_W && gy < GLYPH_H {
+                    if col < hud_cols() && (row as usize) < hud_lines() && gx < GLYPH_W && gy < GLYPH_H {
                         if let Some(&ch) = lines[row as usize].as_bytes().get(col as usize) {
                             let bits = glyph(ch.to_ascii_uppercase())[gy as usize];
                             if ((bits >> (GLYPH_W - 1 - gx)) & 1) != 0 {
@@ -469,7 +491,13 @@ pub(crate) struct FpsHud {
 impl FpsHud {
     pub(crate) fn new() -> Self {
         let fg = crate::framegen::enabled();
-        let line0 = if fg {
+        let line0 = if is_mini() {
+            if fg {
+                "FPS -- FG --".to_owned()
+            } else {
+                " -- FPS".to_owned()
+            }
+        } else if fg {
             "FPS -- FG --  --MS".to_owned()
         } else {
             "FPS --      --.-MS".to_owned()
@@ -568,7 +596,17 @@ impl FpsHud {
         } else {
             [255, 107, 74] // vivid coral-orange
         };
-        if crate::framegen::enabled() {
+        if is_mini() {
+            if crate::framegen::enabled() {
+                self.lines[0] = format!(
+                    "FPS {:<2.0} FG {:<2.0}",
+                    self.ema_real_fps.round(),
+                    self.ema_shown_fps.round(),
+                );
+            } else {
+                self.lines[0] = format!("{:>3.0} FPS", self.ema_real_fps.round());
+            }
+        } else if crate::framegen::enabled() {
             self.lines[0] = format!(
                 "FPS {:<2.0} FG {:<2.0} {:>4.0}MS",
                 self.ema_real_fps.round(),

@@ -54,8 +54,8 @@
     <shadowAlphaTintedShadows value="false" />
     <shadowLongShadows value="false" />
     <shadowParticleShadows value="false" />
-    <sharpenEnabled value="true" />
-    <sharpenIntensity value="0.650000" />
+    <sharpenEnabled value="false" />
+    <sharpenIntensity value="0.000000" />
     <ssroSampleCount value="1" />
     <transferQueuesEnabled value="true" />
     <treeTessellationEnabled value="false" />
