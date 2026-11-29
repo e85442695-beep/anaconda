@@ -114,9 +114,14 @@ impl Rec {
             return;
         }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        // A resource whose state changes again: what is held goes first, so
-        // that no call holds two changes of one resource.
-        if barriers.iter().filter_map(named).any(|r| held.names.contains(r)) {
+        // A resource whose state changes again, or a global UAV/aliasing barrier
+        // (naming no resource): what is held goes first, so no single
+        // ResourceBarrier call holds two barriers on one resource.
+        let conflicts = barriers.iter().any(|b| match named_pair(b) {
+            (None, None) => !held.barriers.is_empty(),
+            (a, b) => a.is_some_and(|r| held.names.contains(r)) || b.is_some_and(|r| held.names.contains(r)),
+        });
+        if conflicts {
             // SAFETY: as in `flush`.
             unsafe { self.list.ResourceBarrier(&held.barriers) };
             held.clear();
@@ -126,8 +131,14 @@ impl Rec {
         // through them (their pointers are borrowed, `ManuallyDrop`).
         held.barriers
             .extend(barriers.iter().map(|b| unsafe { std::ptr::read(b) }));
-        for name in barriers.iter().filter_map(named) {
-            held.names.insert(name);
+        for b in barriers {
+            let (a, c) = named_pair(b);
+            if let Some(r) = a {
+                held.names.insert(r);
+            }
+            if let Some(r) = c {
+                held.names.insert(r);
+            }
         }
         STATS[0].fetch_add(1, Relaxed);
         self.any.store(true, Relaxed);
@@ -192,16 +203,23 @@ fn names_index_preserves_conflict_boundaries() {
     assert!(!index.contains(1));
 }
 
-/// The resource a state change or aliasing names (its interface pointer).
-fn named(b: &D3D12_RESOURCE_BARRIER) -> Option<usize> {
+/// The resource(s) a transition, aliasing, or UAV barrier names (their interface pointers).
+/// `(None, None)` denotes a global UAV or aliasing barrier affecting all resources.
+fn named_pair(b: &D3D12_RESOURCE_BARRIER) -> (Option<usize>, Option<usize>) {
+    let raw = |p: Option<&ID3D12Resource>| p.map(|r| windows::core::Interface::as_raw(r) as usize);
     // SAFETY: the union's member is the one `Type` says; a pointer read.
     unsafe {
-        let p: Option<&ID3D12Resource> = match b.Type {
-            D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => b.Anonymous.Transition.pResource.as_ref(),
-            D3D12_RESOURCE_BARRIER_TYPE_ALIASING => b.Anonymous.Aliasing.pResourceAfter.as_ref(),
-            _ => None,
-        };
-        p.map(|r| windows::core::Interface::as_raw(r) as usize)
+        match b.Type {
+            D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
+                (raw(b.Anonymous.Transition.pResource.as_ref()), None)
+            }
+            D3D12_RESOURCE_BARRIER_TYPE_ALIASING => (
+                raw(b.Anonymous.Aliasing.pResourceBefore.as_ref()),
+                raw(b.Anonymous.Aliasing.pResourceAfter.as_ref()),
+            ),
+            D3D12_RESOURCE_BARRIER_TYPE_UAV => (raw(b.Anonymous.UAV.pResource.as_ref()), None),
+            _ => (None, None),
+        }
     }
 }
 
