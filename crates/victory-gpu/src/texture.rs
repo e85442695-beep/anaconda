@@ -906,7 +906,7 @@ fn record_upload(
             },
         };
         // SAFETY: an open list and a live texture.
-        unsafe { list.list.ResourceBarrier(&[aliasing]) };
+        unsafe { list.list.barriers(&[aliasing]) };
     }
     crate::list::ensure_state(list, resource, COPY_DEST);
     // The staging/plane upload buffer lives until the list is reset.
@@ -1203,7 +1203,8 @@ impl Staging {
             }
         }
         let max_dim = self.layout.desc.width.max(self.layout.desc.height);
-        let trimmed = crate::tiles::trim_held_levels(held, mips.len() as u32, max_dim);
+        let pc_fmt = self.footprints.first().map_or(0, |f| f.Footprint.Format.0 as u32);
+        let trimmed = crate::tiles::trim_held_levels(held, mips.len() as u32, max_dim, pc_fmt);
         // Never ask `tiles::uploaded` to map levels below `self.first` that
         // `record_upload` does not stage/copy (prevents uninitialized tiles).
         if self.first > 0 && self.first < 32 {
@@ -1649,6 +1650,7 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
         crate::tiles::min_kept_level(
             layout.mips.len() as u32,
             layout.desc.width.max(layout.desc.height),
+            crate::resource::pc_format(desc.format),
         )
     } else {
         0
@@ -1863,7 +1865,11 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     let level0 = copy.base;
     let mips = level0 + u32::from(d.MipLevels);
     let tile_floor = if on_demand {
-        crate::tiles::min_kept_level(mips, d.Width.max(u64::from(d.Height)) as u32)
+        crate::tiles::min_kept_level(
+            mips,
+            d.Width.max(u64::from(d.Height)) as u32,
+            d.Format.0 as u32,
+        )
     } else {
         0
     };

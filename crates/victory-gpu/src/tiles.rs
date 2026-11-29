@@ -166,8 +166,24 @@ fn trim_held_levels_for(
     trimmed
 }
 
-fn drop_config() -> (u32, u32, u32) {
-    static CFG: std::sync::OnceLock<(u32, u32, u32)> = std::sync::OnceLock::new();
+/// Whether `pc_fmt` is a BC4 (single-channel mask/roughness/AO) or BC5
+/// (two-channel tangent-space normal) DXGI format. Auxiliary maps tolerate a
+/// tighter dimension cap (`VICTORY_TEXTURE_MAX_DIM_AUX=256`) while color maps
+/// (`BC1`/`BC3`/`BC7`) stay crisp at `VICTORY_TEXTURE_MAX_DIM=512`.
+pub(crate) fn is_aux_bc_format(pc_fmt: u32) -> bool {
+    matches!(pc_fmt, 79..=84)
+}
+
+pub(crate) fn cap_for_format(pc_fmt: u32, max_dim_cap: u32, max_dim_aux: u32) -> u32 {
+    if max_dim_aux > 0 && is_aux_bc_format(pc_fmt) {
+        if max_dim_cap > 0 { max_dim_cap.min(max_dim_aux) } else { max_dim_aux }
+    } else {
+        max_dim_cap
+    }
+}
+
+fn drop_config() -> (u32, u32, u32, u32) {
+    static CFG: std::sync::OnceLock<(u32, u32, u32, u32)> = std::sync::OnceLock::new();
     *CFG.get_or_init(|| {
         let drop = std::env::var("VICTORY_TILES_DROP")
             .ok()
@@ -184,26 +200,34 @@ fn drop_config() -> (u32, u32, u32) {
             .and_then(|v| v.trim().parse::<u32>().ok())
             .filter(|&v| v > 0)
             .map_or(0, |v| v.clamp(128, 8192));
-        if drop > 0 || max_dim_cap > 0 {
+        let max_dim_aux = std::env::var("VICTORY_TEXTURE_MAX_DIM_AUX")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&v| v > 0)
+            .map_or(0, |v| v.clamp(128, 8192));
+        if drop > 0 || max_dim_cap > 0 || max_dim_aux > 0 {
             tracing::warn!(
                 drop,
                 min_dim,
                 max_dim_cap,
-                "tiled top-mip drop/cap active (VICTORY_TILES_DROP / VICTORY_TEXTURE_MAX_DIM)"
+                max_dim_aux,
+                "tiled top-mip drop/cap active (VICTORY_TILES_DROP / VICTORY_TEXTURE_MAX_DIM / VICTORY_TEXTURE_MAX_DIM_AUX)"
             );
         }
-        (drop, min_dim, max_dim_cap)
+        (drop, min_dim, max_dim_cap, max_dim_aux)
     })
 }
 
-pub(crate) fn wants_drop(max_dim: u32) -> bool {
-    let (drop, min_dim, max_dim_cap) = drop_config();
-    (drop > 0 && max_dim >= min_dim) || (max_dim_cap > 0 && max_dim > max_dim_cap)
+pub(crate) fn wants_drop(max_dim: u32, pc_fmt: u32) -> bool {
+    let (drop, min_dim, max_dim_cap, max_dim_aux) = drop_config();
+    let cap = cap_for_format(pc_fmt, max_dim_cap, max_dim_aux);
+    (drop > 0 && max_dim >= min_dim) || (cap > 0 && max_dim > cap)
 }
 
-pub(crate) fn trim_held_levels(held: u32, levels: u32, max_dim: u32) -> u32 {
-    let (drop, min_dim, max_dim_cap) = drop_config();
-    trim_held_levels_for(held, levels, max_dim, drop, min_dim, max_dim_cap)
+pub(crate) fn trim_held_levels(held: u32, levels: u32, max_dim: u32, pc_fmt: u32) -> u32 {
+    let (drop, min_dim, max_dim_cap, max_dim_aux) = drop_config();
+    let cap = cap_for_format(pc_fmt, max_dim_cap, max_dim_aux);
+    trim_held_levels_for(held, levels, max_dim, drop, min_dim, cap)
 }
 
 /// Lowest mip level that [`trim_held_levels`] can ever keep for a tiled 2D
@@ -218,9 +242,10 @@ pub(crate) fn min_kept_level_for(levels: u32, max_dim: u32, drop: u32, min_dim: 
     trimmed.trailing_zeros().min(levels - 1)
 }
 
-pub(crate) fn min_kept_level(levels: u32, max_dim: u32) -> u32 {
-    let (drop, min_dim, max_dim_cap) = drop_config();
-    min_kept_level_for(levels, max_dim, drop, min_dim, max_dim_cap)
+pub(crate) fn min_kept_level(levels: u32, max_dim: u32, pc_fmt: u32) -> u32 {
+    let (drop, min_dim, max_dim_cap, max_dim_aux) = drop_config();
+    let cap = cap_for_format(pc_fmt, max_dim_cap, max_dim_aux);
+    min_kept_level_for(levels, max_dim, drop, min_dim, cap)
 }
 
 /// When VRAM is tight (`!room`) and `VICTORY_TILES_TAIL_ALWAYS=1`, returns the
@@ -2033,6 +2058,24 @@ void look() {
         assert_eq!(trim_held_levels_for((1u32 << 11) - 1, 11, 1024, 0, 512, 256), ((1u32 << 11) - 1) & !0b11);
         assert_eq!(trim_held_levels_for(0b111111, 10, 512, 0, 512, 256), 0b111110);
         assert_eq!(trim_held_levels_for(0b11111, 9, 256, 0, 512, 256), 0b11111);
+    }
+
+    #[test]
+    fn cap_for_format_distinguishes_color_and_aux_bc() {
+        // Color BC7 (98/99) and BC1/BC3 (71/77) stay at 512px
+        assert_eq!(cap_for_format(98, 512, 256), 512);
+        assert_eq!(cap_for_format(71, 512, 256), 512);
+        assert_eq!(cap_for_format(77, 512, 256), 512);
+        // Aux BC4 (79..=81) and BC5 (82..=84) tighten to 256px
+        for fmt in 79..=84 {
+            assert!(is_aux_bc_format(fmt));
+            assert_eq!(cap_for_format(fmt, 512, 256), 256);
+        }
+        // When aux cap is 0 (disabled), BC5 falls back to main cap
+        assert_eq!(cap_for_format(83, 512, 0), 512);
+        // Verify min_kept_level_for on 2048px: BC7 keeps mip 2 (512px), BC5 keeps mip 3 (256px)
+        assert_eq!(min_kept_level_for(12, 2048, 0, 512, cap_for_format(98, 512, 256)), 2);
+        assert_eq!(min_kept_level_for(12, 2048, 0, 512, cap_for_format(83, 512, 256)), 3);
     }
 
     #[test]

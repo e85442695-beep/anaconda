@@ -1175,7 +1175,7 @@ const BATCHES: u32 = 8;
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
-    pub(crate) list: ID3D12GraphicsCommandList,
+    pub(crate) list: rec::Rec,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -3706,6 +3706,7 @@ pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod panel;
 mod place;
+pub(crate) mod rec;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -4113,7 +4114,7 @@ impl Host {
             }
             Ok(HostList {
                 allocator,
-                list,
+                list: rec::Rec::new(list),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
@@ -8740,8 +8741,144 @@ struct Presenter {
     presents_tearing: bool,
     /// A refused non-tearing present was logged once.
     present_refused: bool,
+    /// Off-thread CPU frame pacer for smooth FrameGen cadence (`VICTORY_FRAME_GEN_PACE`).
+    fg_pacer: FrameGenPacer,
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
+}
+
+/// Whether FrameGen spaces the real frame's `Present` halfway through the
+/// measured real-frame interval on a dedicated CPU thread (`VICTORY_FRAME_GEN_PACE`,
+/// on by default when `VICTORY_FRAME_GEN >= 2`; set `=0` to disable).
+fn frame_gen_pace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FRAME_GEN_PACE").is_none_or(|v| v != "0"))
+}
+
+struct SendSwapChain(IDXGISwapChain3);
+// SAFETY: DXGI swap chain `Present` is serialized with the main thread via
+// `FrameGenPacer`'s mutex (`flush()` before `GetCurrentBackBufferIndex` / `ResizeBuffers`).
+unsafe impl Send for SendSwapChain {}
+
+#[derive(Default)]
+struct PacerState {
+    due: Option<(std::time::Instant, u32, DXGI_PRESENT)>,
+    shutdown: bool,
+}
+
+/// Dedicated CPU frame-pacing thread for Frame Generation: keeps the generated
+/// frame on screen for `~real_frame_ms / mult` (clamped to `8..=55 ms`) before
+/// flipping the already-submitted real frame, without stalling the title's
+/// render thread.
+struct FrameGenPacer {
+    shared: std::sync::Arc<(Mutex<PacerState>, std::sync::Condvar)>,
+    last_real: Option<std::time::Instant>,
+    ema_ms: f64,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FrameGenPacer {
+    fn new() -> Self {
+        Self {
+            shared: std::sync::Arc::new((Mutex::new(PacerState::default()), std::sync::Condvar::new())),
+            last_real: None,
+            ema_ms: 0.0,
+            thread: None,
+        }
+    }
+
+    fn flush(&mut self, swap_chain: &IDXGISwapChain3) {
+        let mut guard = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, interval, flags)) = guard.due.take() {
+            // SAFETY: live swap chain, back buffer already transitioned to PRESENT.
+            let _ = unsafe { swap_chain.Present(interval, flags) };
+            self.shared.1.notify_one();
+        }
+    }
+
+    fn pace_delay(&mut self, mult: u32) -> Option<std::time::Duration> {
+        let now = std::time::Instant::now();
+        if let Some(prev) = self.last_real.replace(now) {
+            let dt_ms = (now.saturating_duration_since(prev).as_secs_f64() * 1000.0).clamp(16.0, 250.0);
+            self.ema_ms = if self.ema_ms == 0.0 {
+                dt_ms
+            } else {
+                self.ema_ms * 0.75 + dt_ms * 0.25
+            };
+        }
+        if mult < 2 || self.ema_ms < 20.0 {
+            return None;
+        }
+        let target_ms = (self.ema_ms / f64::from(mult)).clamp(8.0, 55.0);
+        Some(std::time::Duration::from_micros((target_ms * 1000.0) as u64))
+    }
+
+    fn schedule(
+        &mut self,
+        swap_chain: &IDXGISwapChain3,
+        delay: std::time::Duration,
+        interval: u32,
+        flags: DXGI_PRESENT,
+    ) {
+        if self.thread.is_none() {
+            let shared = std::sync::Arc::clone(&self.shared);
+            let sc = SendSwapChain(swap_chain.clone());
+            self.thread = std::thread::Builder::new()
+                .name("victory-fg-pacer".into())
+                .spawn(move || {
+                    let _keep = &sc;
+                    let mut guard = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if guard.shutdown {
+                            break;
+                        }
+                        match guard.due {
+                            None => {
+                                guard = shared.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                            Some((when, interval, flags)) => {
+                                let now = std::time::Instant::now();
+                                if now < when {
+                                    let (g, _) = shared
+                                        .1
+                                        .wait_timeout(guard, when - now)
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    guard = g;
+                                } else {
+                                    guard.due = None;
+                                    // SAFETY: serialized under `shared.0` mutex; back buffer is in PRESENT state.
+                                    let _ = unsafe { sc.0.Present(interval, flags) };
+                                }
+                            }
+                        }
+                    }
+                })
+                .ok();
+        }
+        if self.thread.is_none() {
+            // Fallback if thread spawn failed: present synchronously.
+            // SAFETY: live swap chain, back buffer in PRESENT state.
+            let _ = unsafe { swap_chain.Present(interval, flags) };
+            return;
+        }
+        let mut guard = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.due = Some((std::time::Instant::now() + delay, interval, flags));
+        self.shared.1.notify_one();
+    }
+}
+
+impl Drop for FrameGenPacer {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.due = None;
+            guard.shutdown = true;
+            self.shared.1.notify_one();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// Whether the swap chain lets a frame be shown as soon as it is presented,
@@ -8993,6 +9130,7 @@ impl Meter {
         late_line(frames);
         crate::queue::behind_line(frames);
         let queue_idle = card_clock_line(frames, ms);
+        rec::line(frames);
         self.performance.record(PerformanceWindow {
             elapsed_ms: elapsed.as_secs_f64() * 1000.0,
             frames: presented,
@@ -9302,6 +9440,7 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
+        p.fg_pacer.flush(&p.swap_chain);
         if planes.is_some() && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
@@ -9551,7 +9690,21 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            present_frame(p, frame);
+            if fg_generated > 0 && frame_gen_pace() {
+                if let Some(delay) = p.fg_pacer.pace_delay(crate::framegen::multiplier()) {
+                    let interval = vsync_interval();
+                    let flags = if interval == 0 && p.presents_tearing {
+                        DXGI_PRESENT_ALLOW_TEARING
+                    } else {
+                        DXGI_PRESENT(0)
+                    };
+                    p.fg_pacer.schedule(&p.swap_chain, delay, interval, flags);
+                } else {
+                    present_frame(p, frame);
+                }
+            } else {
+                present_frame(p, frame);
+            }
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
@@ -9880,6 +10033,7 @@ impl Host {
                 tearing,
                 presents_tearing: tearing,
                 present_refused: false,
+                fg_pacer: FrameGenPacer::new(),
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
             })

@@ -91,7 +91,7 @@ pub(crate) struct ResourceDesc {
     height: u32,
     depth_or_array_size: u16,
     mip_levels: u16,
-    format: u32,
+    pub(crate) format: u32,
     sample_count: u32,
     sample_quality: u32,
     layout: u32,
@@ -1285,8 +1285,8 @@ fn drop_floor_for(width: u64, height: u32, levels: u32, least: u64, max_dim_cap:
 
 #[cfg(windows)]
 fn drop_floor(desc: &ResourceDesc) -> u32 {
-    static CFG: std::sync::OnceLock<(u32, u64, u64)> = std::sync::OnceLock::new();
-    let &(levels, least, max_dim_cap) = CFG.get_or_init(|| {
+    static CFG: std::sync::OnceLock<(u32, u64, u64, u64)> = std::sync::OnceLock::new();
+    let &(levels, least, max_dim_cap, max_dim_aux) = CFG.get_or_init(|| {
         let levels = std::env::var("VICTORY_TEXTURE_DROP")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
@@ -1301,22 +1301,33 @@ fn drop_floor(desc: &ResourceDesc) -> u32 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&v| v > 0)
             .map_or(0, |v| v.clamp(128, 8192));
-        if levels > 0 || (max_dim_cap > 0 && held_only()) {
+        let max_dim_aux = std::env::var("VICTORY_TEXTURE_MAX_DIM_AUX")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .map_or(0, |v| v.clamp(128, 8192));
+        if levels > 0 || ((max_dim_cap > 0 || max_dim_aux > 0) && held_only()) {
             tracing::warn!(
                 levels,
                 least,
                 max_dim_cap,
-                "placed texture mip-drop/cap active (VICTORY_TEXTURE_DROP / VICTORY_TEXTURE_MAX_DIM)"
+                max_dim_aux,
+                "placed texture mip-drop/cap active (VICTORY_TEXTURE_DROP / VICTORY_TEXTURE_MAX_DIM / VICTORY_TEXTURE_MAX_DIM_AUX)"
             );
         }
-        (levels, least, max_dim_cap)
+        (levels, least, max_dim_cap, max_dim_aux)
     });
     // Tiled resources (`texture.is_some()` in `hosted`) apply `VICTORY_TEXTURE_MAX_DIM`
     // in `crate::tiles` and never reach `drop_floor`. Non-tiled fallback placed 2D
     // textures (`texture.is_none() && shape_fits && placed && alias_of.is_none()`)
-    // also honor `max_dim_cap` here so they do not allocate full 1K-4K chains in
-    // `pool_mib` when `VICTORY_LEVELS_ON_DEMAND=1`.
-    drop_floor_for(desc.width, desc.height, levels, least, max_dim_cap)
+    // also honor `max_dim_cap` / `max_dim_aux` here so they do not allocate full
+    // 1K-4K chains in `pool_mib` when `VICTORY_LEVELS_ON_DEMAND=1`.
+    let cap = u64::from(crate::tiles::cap_for_format(
+        pc_format(desc.format),
+        max_dim_cap as u32,
+        max_dim_aux as u32,
+    ));
+    drop_floor_for(desc.width, desc.height, levels, least, cap)
 }
 
 /// The level a host copy begins at for views that start at `first`: one the
@@ -1617,7 +1628,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0)
-                    || crate::tiles::wants_drop(r.desc.width.max(u64::from(r.desc.height)) as u32));
+                    || crate::tiles::wants_drop(
+                        r.desc.width.max(u64::from(r.desc.height)) as u32,
+                        pc_format(r.desc.format),
+                    ));
             let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true) } else { None };
             let cut = reserved
                 .as_ref()
